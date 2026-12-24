@@ -740,7 +740,7 @@ pub async fn network_task(
                             };
 
                             if needs_rotation {
-                                // Read session count before clearing, without cloning all keys.
+                                // Read session count before rotating, without cloning all keys.
                                 let prior_session_count = {
                                     let store = keystore.lock().unwrap_or_else(|e| e.into_inner());
                                     store.session_count()
@@ -754,7 +754,7 @@ pub async fn network_task(
                                 // Audit log the rotation
                                 audit_logger.lock().unwrap_or_else(|e| e.into_inner()).log(SecurityEvent::KeyRotated {
                                     reason: format!(
-                                        "24-hour automatic rotation; {} sessions reset and re-bootstrap initiated",
+                                        "24-hour automatic rotation; {} sessions rebuilt with new keys",
                                         prior_session_count
                                     ),
                                 });
@@ -778,7 +778,7 @@ pub async fn network_task(
 
                                 let _ = event_tx.send(NetworkEvent::KeyRotated);
                                 let _ = event_tx.send(NetworkEvent::SystemMessage {
-                                    content: "Encrypted conversations were reset after key rotation; sessions are re-establishing.".to_string(),
+                                    content: "Direct messages now use the new keys. Group keys were reset; run /groupkey to share them again.".to_string(),
                                 });
                             }
                         }
@@ -1053,16 +1053,25 @@ fn handle_wire_message(
 
                     // DH ratchet step (v0.7.0): only for sessions where both peers
                     // exchanged init ratchet keys. Skipped for v0.6 fallback sessions.
-                    if session.dh_ratchet_enabled
+                    // The header is unauthenticated until decryption succeeds, so the
+                    // step is only derived here and committed below. Otherwise a forged
+                    // frame, or one sent just before a key rotation, would corrupt the
+                    // session.
+                    let ratchet_step = if session.dh_ratchet_enabled
                         && let Some(rk_b64) = &msg.ratchet_key
                         && let Ok(their_new_rk) = decode_public_key(rk_b64)
                         && their_new_rk.as_bytes() != session.their_ratchet_public.as_bytes()
                     {
-                        session.perform_recv_dh_ratchet(their_new_rk);
-                    }
+                        Some(session.derive_recv_dh_ratchet(their_new_rk))
+                    } else {
+                        None
+                    };
 
                     // Single HKDF pass: derive msg_key and carry new_chain (C-1).
-                    let (msg_key, new_chain) = session.derive_recv_key();
+                    let (msg_key, new_chain) = match &ratchet_step {
+                        Some(step) => step.derive_recv_key(),
+                        None => session.derive_recv_key(),
+                    };
                     // Decrypt from already-decoded bytes — no second allocation (C-2).
                     let decrypted = crate::crypto::decrypt_message_bytes(&payload_bytes, &msg_key);
 
@@ -1070,6 +1079,9 @@ fn handle_wire_message(
                         Ok(plaintext) => {
                             if let Some(nonce) = extracted_nonce {
                                 session.record_nonce(&nonce);
+                            }
+                            if let Some(step) = ratchet_step {
+                                session.commit_recv_dh_ratchet(step);
                             }
                             session.commit_recv(new_chain);
                             tracing::debug!("Decrypted message from {}", msg.meta.sender);
@@ -1557,5 +1569,168 @@ mod tests {
             .collect();
 
         assert_eq!(recipients, vec!["bob".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    type SharedStore = Arc<Mutex<KeyStore>>;
+
+    fn store() -> SharedStore {
+        Arc::new(Mutex::new(KeyStore::new()))
+    }
+
+    /// Two stores where the first holds the lower ratchet init key, making it
+    /// the ratchet initiator. Lets tests cover both roles deterministically.
+    fn ordered_stores() -> (SharedStore, SharedStore) {
+        let (a, b) = (store(), store());
+        let a_key = *a.lock().unwrap().ratchet_init_keypair.public.as_bytes();
+        let b_key = *b.lock().unwrap().ratchet_init_keypair.public.as_bytes();
+        if a_key < b_key { (a, b) } else { (b, a) }
+    }
+
+    fn key_exchange(from: &str, store: &SharedStore) -> WireMessage {
+        let s = store.lock().unwrap();
+        build_key_exchange_message(
+            from,
+            &s.get_our_public_key(),
+            None,
+            Some(s.get_our_ratchet_init_public_key()),
+        )
+    }
+
+    /// Feed a frame to `to` and return the text of any chat message it produced.
+    fn receive(msg: WireMessage, to: &str, store: &SharedStore) -> Option<String> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let audit = Arc::new(Mutex::new(SecurityAuditLogger::new(&std::env::temp_dir())));
+        handle_wire_message(msg, &tx, store, &audit, to);
+        let mut text = None;
+        while let Ok(event) = rx.try_recv() {
+            if let NetworkEvent::Message { content, .. } = event {
+                text = Some(content);
+            }
+        }
+        text
+    }
+
+    /// Encrypt a DM the way the `SendMessage` command does.
+    fn dm(from: &str, store: &SharedStore, to: &str, text: &str) -> WireMessage {
+        let mut s = store.lock().unwrap();
+        let session = s.get_session(to).expect("sender must have a session");
+        let (msg_key, new_chain) = session.derive_send_key();
+        let ratchet_key = session
+            .dh_ratchet_enabled
+            .then(|| encode_public_key(&session.ratchet_public));
+        let payload = encrypt_message(text, &msg_key).unwrap();
+        session.commit_send(new_chain);
+
+        let mut msg = build_key_exchange_message(from, &payload, Some(to.to_string()), ratchet_key);
+        msg.msg_type = MessageType::Message;
+        msg.channel = "dm:alice:bob".to_string();
+        msg.encrypted = true;
+        msg
+    }
+
+    fn connect(alice: &SharedStore, bob: &SharedStore) {
+        receive(key_exchange("alice", alice), "bob", bob);
+        receive(key_exchange("bob", bob), "alice", alice);
+    }
+
+    fn assert_two_way(alice: &SharedStore, bob: &SharedStore) {
+        for i in 0..3 {
+            let text = format!("alice {i}");
+            let msg = dm("alice", alice, "bob", &text);
+            assert_eq!(receive(msg, "bob", bob), Some(text));
+            let text = format!("bob {i}");
+            let msg = dm("bob", bob, "alice", &text);
+            assert_eq!(receive(msg, "alice", alice), Some(text));
+        }
+    }
+
+    #[test]
+    fn dms_continue_after_one_side_rotates() {
+        // Rotation picks new random init keys, so repeat to cover both roles.
+        for _ in 0..16 {
+            let (alice, bob) = (store(), store());
+            connect(&alice, &bob);
+            assert_two_way(&alice, &bob);
+
+            alice.lock().unwrap().rotate_ephemeral_key();
+            assert!(alice.lock().unwrap().has_session("bob"));
+            receive(key_exchange("alice", &alice), "bob", &bob);
+            assert_two_way(&alice, &bob);
+        }
+    }
+
+    #[test]
+    fn dms_continue_when_both_sides_rotate_at_once() {
+        for _ in 0..16 {
+            let (alice, bob) = (store(), store());
+            connect(&alice, &bob);
+
+            alice.lock().unwrap().rotate_ephemeral_key();
+            bob.lock().unwrap().rotate_ephemeral_key();
+            // Both announcements were in flight at the same time.
+            connect(&alice, &bob);
+            assert_two_way(&alice, &bob);
+        }
+    }
+
+    #[test]
+    fn dms_continue_after_rotation_without_dh_ratchet() {
+        // v0.6-style peers advertise no ratchet init key.
+        let (alice, bob) = (store(), store());
+        let legacy = |from: &str, s: &SharedStore| {
+            let mut msg = key_exchange(from, s);
+            msg.ratchet_key = None;
+            msg
+        };
+        receive(legacy("alice", &alice), "bob", &bob);
+        receive(legacy("bob", &bob), "alice", &alice);
+
+        alice.lock().unwrap().rotate_ephemeral_key();
+        receive(legacy("alice", &alice), "bob", &bob);
+        assert_two_way(&alice, &bob);
+    }
+
+    #[test]
+    fn dm_in_flight_during_rotation_does_not_break_the_new_session() {
+        for _ in 0..16 {
+            let (alice, bob) = (store(), store());
+            connect(&alice, &bob);
+            assert_two_way(&alice, &bob);
+
+            // Bob sends under the old session; Alice rotates before it arrives.
+            let in_flight = dm("bob", &bob, "alice", "crossed on the wire");
+            alice.lock().unwrap().rotate_ephemeral_key();
+            receive(in_flight, "alice", &alice);
+
+            receive(key_exchange("alice", &alice), "bob", &bob);
+            assert_two_way(&alice, &bob);
+        }
+    }
+
+    #[test]
+    fn forged_ratchet_key_does_not_break_the_session() {
+        let (low, high) = ordered_stores();
+        for (alice, bob) in [(&low, &high), (&high, &low)] {
+            connect(alice, bob);
+            assert_two_way(alice, bob);
+
+            let mut forged = build_key_exchange_message(
+                "alice",
+                &BASE64.encode([1u8; 40]),
+                Some("bob".to_string()),
+                Some(encode_public_key(&PublicKey::from([9u8; 32]))),
+            );
+            forged.msg_type = MessageType::Message;
+            forged.channel = "dm:alice:bob".to_string();
+            forged.encrypted = true;
+            receive(forged, "bob", bob);
+
+            assert_two_way(alice, bob);
+        }
     }
 }

@@ -83,11 +83,38 @@ pub struct PeerSession {
     /// outgoing encrypted DM so the peer can detect a ratchet rotation.
     pub ratchet_public: PublicKey,
     /// Last known DH ratchet public key from the peer. When an incoming DM
-    /// carries a different value, `perform_recv_dh_ratchet` is triggered.
+    /// carries a different value, a DH ratchet step is performed.
     pub their_ratchet_public: PublicKey,
     /// `true` for v0.7+ peers that exchanged init ratchet keys; `false` for
     /// v0.6 fallback sessions. Prevents DH ratchet operations on legacy peers.
     pub dh_ratchet_enabled: bool,
+    /// The peer's advertised ratchet *init* key (from KEY_EXCHANGE), or `None`
+    /// for v0.6 peers. Kept so we can rebuild this session after our own key
+    /// rotation without waiting for the peer to re-send their keys.
+    their_ratchet_init: Option<PublicKey>,
+}
+
+/// Result of a receive-side DH ratchet step that has not been applied yet.
+///
+/// The ratchet key in a message header is unauthenticated until the message
+/// decrypts, so callers derive a step, try to decrypt with it, and only then
+/// apply it with [`PeerSession::commit_recv_dh_ratchet`].
+pub struct RecvRatchetStep {
+    root_key: [u8; 32],
+    recv_chain: [u8; 32],
+    send_chain: [u8; 32],
+    their_ratchet_public: PublicKey,
+    ratchet_keypair: EphemeralKeypair,
+}
+
+impl RecvRatchetStep {
+    /// Derive the first receive message key of the new chain.
+    ///
+    /// Returns `(msg_key, new_chain)`, like [`PeerSession::derive_recv_key`].
+    pub fn derive_recv_key(&self) -> ([u8; 32], [u8; 32]) {
+        let (new_chain, msg_key) = ratchet_chain_key(&self.recv_chain);
+        (msg_key, new_chain)
+    }
 }
 
 impl PeerSession {
@@ -143,14 +170,13 @@ impl PeerSession {
         self.nonce_order.push_back(*nonce);
     }
 
-    /// Execute a DH ratchet step on receiving a DM whose `ratchet_key` differs
-    /// from `their_ratchet_public`.
+    /// Derive a DH ratchet step for a received DM whose `ratchet_key` differs
+    /// from `their_ratchet_public`, without mutating the session.
     ///
     /// Step 1 — derive new recv chain (ECDH with peer's new ratchet key).
     /// Step 2 — generate fresh local keypair; derive new send chain so future
     ///          outgoing messages carry post-compromise-secured state.
-    /// Both chains and counters are committed atomically at the end.
-    pub fn perform_recv_dh_ratchet(&mut self, their_new_ratchet: PublicKey) {
+    pub fn derive_recv_dh_ratchet(&self, their_new_ratchet: PublicKey) -> RecvRatchetStep {
         // Step 1: advance recv chain using our current ratchet secret + peer's new key.
         let dh = self.ratchet_secret.diffie_hellman(&their_new_ratchet);
         let (root1, recv_chain) = kdf_rk(&self.root_key, dh.as_bytes());
@@ -160,14 +186,33 @@ impl PeerSession {
         let dh2 = new_kp.secret.diffie_hellman(&their_new_ratchet);
         let (root2, send_chain) = kdf_rk(&root1, dh2.as_bytes());
 
-        self.root_key = root2;
-        self.recv_chain = recv_chain;
+        RecvRatchetStep {
+            root_key: root2,
+            recv_chain,
+            send_chain,
+            their_ratchet_public: their_new_ratchet,
+            ratchet_keypair: new_kp,
+        }
+    }
+
+    /// Apply a step from [`derive_recv_dh_ratchet`]. Call only after the message
+    /// that carried the new ratchet key has decrypted successfully.
+    pub fn commit_recv_dh_ratchet(&mut self, step: RecvRatchetStep) {
+        self.root_key = step.root_key;
+        self.recv_chain = step.recv_chain;
         self.recv_counter = 0;
-        self.send_chain = send_chain;
+        self.send_chain = step.send_chain;
         self.send_counter = 0;
-        self.their_ratchet_public = their_new_ratchet;
-        self.ratchet_secret = new_kp.secret;
-        self.ratchet_public = new_kp.public;
+        self.their_ratchet_public = step.their_ratchet_public;
+        self.ratchet_secret = step.ratchet_keypair.secret;
+        self.ratchet_public = step.ratchet_keypair.public;
+    }
+
+    /// Test-only convenience: derive and immediately apply a DH ratchet step.
+    #[cfg(test)]
+    pub fn perform_recv_dh_ratchet(&mut self, their_new_ratchet: PublicKey) {
+        let step = self.derive_recv_dh_ratchet(their_new_ratchet);
+        self.commit_recv_dh_ratchet(step);
     }
 }
 
@@ -355,14 +400,37 @@ impl KeyStore {
     }
 
     /// Rotate our ephemeral keypair (forward secrecy)
+    ///
+    /// Sessions are rebuilt immediately from our new keys and the public keys
+    /// each peer last advertised. Peers do not answer our re-broadcast
+    /// KEY_EXCHANGE, but on receiving it they derive the same session from the
+    /// same inputs, so both sides converge without an extra round trip.
+    ///
+    /// Rebuilt sessions start unverified: the safety number covers our own
+    /// ephemeral key, so it changes when we rotate.
     pub fn rotate_ephemeral_key(&mut self) {
         tracing::info!("Rotating ephemeral keypair for forward secrecy");
         self.ephemeral = generate_ephemeral_keypair();
         self.ephemeral_created_at = Utc::now();
         self.ratchet_init_keypair = generate_ephemeral_keypair();
 
-        // Clear all sessions - they need to re-establish with new key
+        let peers: Vec<(String, PublicKey, Option<PublicKey>)> = self
+            .sessions
+            .iter()
+            .map(|(name, s)| (name.clone(), s.their_public_key, s.their_ratchet_init))
+            .collect();
+
+        // Drop everything derived from the old keys, then rebuild.
         self.clear_all_sessions();
+        for (username, public_key, ratchet_init) in peers {
+            self.store_peer_public_key_decoded(&username, public_key);
+            if let Some(key) = ratchet_init {
+                self.store_peer_ratchet_key_decoded(&username, key);
+            }
+            if let Err(e) = self.establish_session(&username) {
+                tracing::error!("Failed to rebuild session with {}: {}", username, e);
+            }
+        }
 
         // Clear group sender-key state so peers can safely re-distribute
         // after pairwise sessions are re-established.
@@ -425,8 +493,9 @@ impl KeyStore {
         //
         // If the peer's init ratchet key is absent (v0.6 client), skip the DH
         // step entirely and fall back to symmetric-only ratchet.
+        let their_ratchet_init = self.take_peer_ratchet_key(username);
         let (root_key, ratchet_secret, ratchet_public, their_ratchet_public, dh_ratchet_enabled) =
-            if let Some(their_init_ratchet) = self.take_peer_ratchet_key(username) {
+            if let Some(their_init_ratchet) = their_ratchet_init {
                 let dh_init = self
                     .ratchet_init_keypair
                     .secret
@@ -450,7 +519,7 @@ impl KeyStore {
                 // Initiator (lex-lower ratchet pub) pre-advances the send chain immediately
                 // so the first outbound DM carries a key the peer has never seen.
                 // ECDH commutativity: DH(new_secret, their_init) == DH(their_init_secret, new_pub),
-                // so the responder's perform_recv_dh_ratchet derives the matching recv chain.
+                // so the responder's receive ratchet step derives the matching recv chain.
                 let init_secret = self.ratchet_init_keypair.secret.clone();
                 let init_public = self.ratchet_init_keypair.public;
                 let (root_key, ratchet_secret, ratchet_public) = if our_rp < their_rp {
@@ -487,6 +556,7 @@ impl KeyStore {
             ratchet_public,
             their_ratchet_public,
             dh_ratchet_enabled,
+            their_ratchet_init,
         };
 
         self.sessions.insert(username.to_string(), session);
@@ -929,7 +999,7 @@ mod tests {
     fn test_verification_survives_rotation_for_warning() {
         // Regression for PR #9 review: a peer verified before our own rotation
         // must still trigger the loud "verified peer" warning if their key later
-        // changes, even though rotation cleared the live session.
+        // changes, even though rotation replaced the live session.
         let mut alice = KeyStore::new();
         let bob_pub_b64 = KeyStore::new().get_our_public_key();
         let bob_pub = crate::crypto::decode_public_key(&bob_pub_b64).unwrap();
@@ -939,9 +1009,9 @@ mod tests {
         alice.establish_session("bob").unwrap();
         alice.verify_peer("bob").unwrap();
 
-        // Our 24h rotation clears sessions (and the live verified badge)…
+        // Our 24h rotation rebuilds sessions as unverified…
         alice.rotate_ephemeral_key();
-        assert!(!alice.is_verified("bob"), "rotation clears the live session badge");
+        assert!(!alice.is_verified("bob"), "rotation resets the live session badge");
 
         // …but a subsequent key change for bob must still be flagged as a
         // previously-verified peer (the warning must not be suppressed).
@@ -984,7 +1054,7 @@ mod tests {
 
     #[test]
     fn test_rotation_preserves_known_peer_keys() {
-        // rotate_ephemeral_key() clears sessions; it must NOT wipe the TOFU
+        // rotate_ephemeral_key() replaces sessions; it must NOT wipe the TOFU
         // baseline, or every peer would look like a key change after rotation.
         let mut store = KeyStore::new();
         let peer_pub = peer_pubkey();
