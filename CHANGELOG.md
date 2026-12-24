@@ -17,11 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its `.sha256` file when looking up the release asset.
 - **Install routes** — `/install` and `/install.ps1` are served by both server
   binaries, not only the Shuttle one.
+- **Direct messages after key rotation** — a client that rotated its keys after
+  24 hours lost every DM session until each peer reconnected or rotated.
+  Sessions are now rebuilt immediately with the new keys.
 
 ### Security
 
 - Both install scripts verify the SHA-256 checksum published with the release
   and abort on a missing or mismatched checksum.
+- The DH ratchet only advances after a message decrypts. A forged frame, or a DM
+  in flight during a key rotation, could previously break the session.
 
 ## [0.7.1] - 2026-06-09
 
