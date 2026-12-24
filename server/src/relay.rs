@@ -7,9 +7,10 @@
 // Privacy note: routing means the relay now learns *recipient* and *sender*
 // usernames for DMs (the social graph), a deliberate trade-off documented in
 // docs/user/SECURITY.md. Message *content* remains opaque ciphertext — the
-// server still cannot read it. Anything it cannot confidently route (group,
-// global, typing, key-exchange broadcasts, or an offline/unknown recipient)
-// falls back to the original broadcast behavior.
+// server still cannot read it. Frames addressed to one person (DMs, including
+// their typing indicators and reactions) are dropped if that person is not
+// connected; broadcasting them would show everyone who is messaging whom.
+// Everything else (group, global, key-exchange broadcasts) is broadcast.
 
 use axum::extract::ws::{Message, WebSocket};
 use futures::{stream::StreamExt, SinkExt};
@@ -62,6 +63,29 @@ struct Envelope {
     message_id: Option<String>,
 }
 
+impl Envelope {
+    /// The one user this frame is for, or `None` if it should be broadcast.
+    ///
+    /// Clients up to v0.7.1 omit `recipient` on DM typing indicators and
+    /// reactions, so for `dm:a:b` channels it falls back to the participant who
+    /// is not the sender. An unusable DM channel yields an empty name, which
+    /// never matches a client, so the frame is dropped instead of broadcast.
+    fn direct_recipient(&self) -> Option<&str> {
+        if self.channel.starts_with("group:") {
+            return None;
+        }
+        if let Some(recipient) = self.recipient.as_deref() {
+            return Some(recipient);
+        }
+        let participants = self.channel.strip_prefix("dm:")?;
+        Some(match participants.split_once(':') {
+            Some((a, b)) if a == self.meta.sender => b,
+            Some((a, b)) if b == self.meta.sender => a,
+            _ => "",
+        })
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct EnvelopeMeta {
     #[serde(default)]
@@ -71,7 +95,8 @@ struct EnvelopeMeta {
 /// Per-connection state held in the registry.
 struct ClientHandle {
     tx: mpsc::Sender<Arc<str>>,
-    /// Username learned from this client's AUTH message, if any.
+    /// Username claimed in this client's AUTH message, if any. `Registry::names`
+    /// decides who owns a name; a client may be waiting for one still in use.
     username: Option<String>,
     /// Real client IP (from `util::real_ip`), stored for pruning `auth_rate` on disconnect.
     from_ip: IpAddr,
@@ -85,6 +110,40 @@ struct Registry {
     clients: HashMap<ClientId, ClientHandle>,
     /// username -> client id (for O(1) DM routing)
     names: HashMap<String, ClientId>,
+}
+
+impl Registry {
+    /// Remove a client, passing its name on if someone else is waiting for it.
+    fn remove(&mut self, id: ClientId) -> Option<ClientHandle> {
+        let handle = self.clients.remove(&id)?;
+        if let Some(name) = &handle.username {
+            self.release_name(id, name);
+        }
+        Some(handle)
+    }
+
+    /// Give up `name` if `id` owns it. The longest-connected other client that
+    /// claimed it takes over: typically the same user, who reconnected before
+    /// the relay noticed their old connection had died.
+    fn release_name(&mut self, id: ClientId, name: &str) {
+        if self.names.get(name) != Some(&id) {
+            return;
+        }
+        let next = self
+            .clients
+            .iter()
+            .filter(|(other, handle)| **other != id && handle.username.as_deref() == Some(name))
+            .map(|(&other, _)| other)
+            .min();
+        match next {
+            Some(next) => {
+                self.names.insert(name.to_string(), next);
+            }
+            None => {
+                self.names.remove(name);
+            }
+        }
+    }
 }
 
 /// Shared state for the relay server
@@ -186,15 +245,7 @@ impl RelayState {
         // touching auth_rate (consistent lock-acquisition order avoids deadlocks).
         let from_ip = {
             let mut reg = self.registry.write().await;
-            let maybe_handle = reg.clients.remove(&id);
-            if let Some(ref handle) = maybe_handle
-                && let Some(ref name) = handle.username
-                // Only clear the name index if it still points at this client
-                // (a reconnect under the same name may have re-claimed it).
-                && reg.names.get(name.as_str()) == Some(&id)
-            {
-                reg.names.remove(name.as_str());
-            }
+            let maybe_handle = reg.remove(id);
             info!("Client {} disconnected. Total clients: {}", id, reg.clients.len());
             maybe_handle.map(|h| h.from_ip)
         };
@@ -209,10 +260,11 @@ impl RelayState {
     /// keep the index consistent with the live client table:
     /// - if the client is already gone (e.g. evicted for a full buffer) nothing
     ///   is inserted, so the index never points at a non-existent connection
-    ///   (which would silently drop DMs instead of falling back to broadcast);
-    /// - a name already held by a *different, still-connected* client is left
-    ///   untouched and the claim ignored, so no connection can hijack another
-    ///   user's DMs by re-AUTHing as them — those DMs just keep broadcasting;
+    ///   (which would silently drop DMs);
+    /// - a name already held by a *different, still-connected* client stays with
+    ///   that client, so no connection can hijack another user's DMs by
+    ///   re-AUTHing as them. The claim is remembered and takes effect when the
+    ///   holder disconnects (see [`Registry::release_name`]);
     /// - if this client previously claimed a different name, that stale index
     ///   entry is dropped before the new one is recorded.
     async fn set_username(&self, id: ClientId, name: &str) {
@@ -227,25 +279,24 @@ impl RelayState {
             return;
         }
 
-        // Refuse to steal a name another live client already holds.
-        if let Some(&owner) = reg.names.get(name)
-            && owner != id
-            && reg.clients.contains_key(&owner)
-        {
-            debug!("Client {} tried to claim in-use name '{}'; ignoring", id, name);
-            return;
-        }
-
-        // Drop any previous name this client held so no stale entry lingers.
+        // Record the claim, giving up any previous name so no stale entry lingers.
         let previous = reg
             .clients
             .get_mut(&id)
             .and_then(|handle| handle.username.replace(name.to_string()));
         if let Some(old) = previous
             && old != name
-            && reg.names.get(&old) == Some(&id)
         {
-            reg.names.remove(&old);
+            reg.release_name(id, &old);
+        }
+
+        // Refuse to steal a name another live client already holds.
+        if let Some(&owner) = reg.names.get(name)
+            && owner != id
+            && reg.clients.contains_key(&owner)
+        {
+            debug!("Client {} is waiting for in-use name '{}'", id, name);
+            return;
         }
 
         reg.names.insert(name.to_string(), id);
@@ -253,7 +304,8 @@ impl RelayState {
     }
 
     /// Parse and relay one inbound message: learn usernames from AUTH, unicast
-    /// routable DMs, and broadcast everything else.
+    /// frames addressed to one user (dropping them if that user is not
+    /// connected), and broadcast everything else.
     async fn relay(&self, from: ClientId, from_ip: IpAddr, content: String) {
         match serde_json::from_str::<Envelope>(&content) {
             Ok(env) => {
@@ -266,17 +318,16 @@ impl RelayState {
                     self.set_username(from, &env.meta.sender).await;
                 }
 
-                // Unicast only a true, routable DM: a named recipient that is
-                // currently connected, on a non-group channel. Everything else
-                // (group, global, typing, key-exchange broadcast, offline or
-                // unknown recipient) falls through to broadcast.
-                if let Some(recipient) = env.recipient.as_deref()
-                    && !env.channel.starts_with("group:")
-                    && let Some(target) = self.lookup(recipient).await
-                {
+                // A frame for one user goes to that user or nobody. The missing
+                // ACK leaves the sender's message at "sent", not "delivered".
+                if let Some(recipient) = env.direct_recipient() {
+                    let Some(target) = self.lookup(recipient).await else {
+                        debug!("Dropping direct frame from client {}: recipient offline", from);
+                        return;
+                    };
                     self.unicast(target, content).await;
                     // ACK back to the sender when the message carried an ID.
-                    if let Some(mid) = env.message_id {
+                    if let Some(mid) = env.message_id.clone() {
                         self.send_ack(from, mid, recipient.to_string()).await;
                     }
                     return;
@@ -366,12 +417,7 @@ impl RelayState {
     async fn remove_clients(&self, ids: &[ClientId]) {
         let mut reg = self.registry.write().await;
         for &id in ids {
-            if let Some(handle) = reg.clients.remove(&id) {
-                if let Some(name) = handle.username
-                    && reg.names.get(&name) == Some(&id)
-                {
-                    reg.names.remove(&name);
-                }
+            if reg.remove(id).is_some() {
                 debug!("Removed dead client {}", id);
             }
         }
@@ -615,20 +661,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dm_to_unknown_recipient_falls_back_to_broadcast() {
+    async fn dm_to_offline_recipient_reaches_nobody() {
         let state = RelayState::with_limits(10, 8);
 
         let (alice, _alice_rx) = state.try_register_client(test_ip()).await.unwrap();
         let (_bob, mut bob_rx) = state.try_register_client(test_ip()).await.unwrap();
 
-        // Alice authenticates; bob does NOT, so "bob" is unknown to the relay.
         state.relay(alice, test_ip(), auth_json("alice")).await;
+        state.relay(_bob, test_ip(), auth_json("bob")).await;
         while bob_rx.try_recv().is_ok() {}
 
-        // DM to the (unregistered) name falls back to broadcast, so bob still
-        // receives it — preserving pre-routing delivery behavior.
-        state.relay(alice, test_ip(), dm_json("alice", "bob")).await;
-        assert!(bob_rx.try_recv().is_ok(), "fallback broadcast should reach bob");
+        // Broadcasting this would show bob that alice is messaging carol.
+        state.relay(alice, test_ip(), dm_json("alice", "carol")).await;
+        assert!(bob_rx.try_recv().is_err(), "bystander must not see the DM");
+    }
+
+    #[tokio::test]
+    async fn dm_typing_without_recipient_goes_only_to_the_peer() {
+        let state = RelayState::with_limits(10, 8);
+        let (alice, _alice_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (bob, mut bob_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (carol, mut carol_rx) = state.try_register_client(test_ip()).await.unwrap();
+        state.relay(alice, test_ip(), auth_json("alice")).await;
+        state.relay(bob, test_ip(), auth_json("bob")).await;
+        state.relay(carol, test_ip(), auth_json("carol")).await;
+        while bob_rx.try_recv().is_ok() {}
+        while carol_rx.try_recv().is_ok() {}
+
+        // Clients up to v0.7.1 send DM typing indicators without a recipient.
+        let typing = |channel: &str| {
+            format!(
+                r#"{{"type":"TYPING","payload":"","channel":"{channel}","meta":{{"sender":"alice","timestamp":0}},"is_typing":true}}"#
+            )
+        };
+        state.relay(alice, test_ip(), typing("dm:alice:bob")).await;
+        assert!(bob_rx.try_recv().is_ok());
+        assert!(carol_rx.try_recv().is_err(), "bystander must not see DM typing");
+
+        // A DM channel the sender is not part of is dropped, not broadcast.
+        state.relay(alice, test_ip(), typing("dm:bob:carol")).await;
+        assert!(bob_rx.try_recv().is_err());
+        assert!(carol_rx.try_recv().is_err());
+
+        // Typing in global still reaches everyone.
+        state.relay(alice, test_ip(), typing("global")).await;
+        assert!(bob_rx.try_recv().is_ok());
+        assert!(carol_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn reconnected_client_takes_over_its_name_when_the_old_one_dies() {
+        let state = RelayState::with_limits(10, 8);
+        let (old, _old_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (new, _new_rx) = state.try_register_client(test_ip()).await.unwrap();
+        state.relay(old, test_ip(), auth_json("bob")).await;
+
+        // Bob reconnects before the relay notices the old connection is dead.
+        state.relay(new, test_ip(), auth_json("bob")).await;
+        assert_eq!(state.lookup("bob").await, Some(old));
+
+        state.unregister_client(old).await;
+        assert_eq!(state.lookup("bob").await, Some(new));
+
+        state.unregister_client(new).await;
+        assert_eq!(state.lookup("bob").await, None);
     }
 
     #[tokio::test]
@@ -750,20 +846,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_ack_on_broadcast_fallback() {
+    async fn no_ack_when_recipient_is_offline() {
         let state = RelayState::with_limits(10, 8);
         let (alice, mut alice_rx) = state.try_register_client(test_ip()).await.unwrap();
-        // Bystander receives the broadcast but alice should get no ACK.
         let (_bystander, _bystander_rx) = state.try_register_client(test_ip()).await.unwrap();
 
         state.relay(alice, test_ip(), auth_json("alice")).await;
         while alice_rx.try_recv().is_ok() {}
 
-        // DM to an unknown recipient falls back to broadcast — no ACK.
+        // DM to an unknown recipient is dropped, so there is no ACK.
         state
             .relay(alice, test_ip(), dm_json_with_id("alice", "nobody", "test-uuid-2"))
             .await;
-        assert!(alice_rx.try_recv().is_err(), "no ACK on broadcast fallback");
+        assert!(alice_rx.try_recv().is_err(), "no ACK for an undelivered DM");
     }
 
     // ── Auth rate-limiting tests ─────────────────────────────────────────────

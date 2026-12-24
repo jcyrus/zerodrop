@@ -2,7 +2,7 @@
 
 ## 🏗️ Overview
 
-The ZeroDrop server is a **near-dumb relay** - it forwards WebSocket messages without ever decrypting their content; all message security is client-side. As of v0.6 it does the minimum parsing required to **route direct messages to a single recipient** (unicast) instead of broadcasting every DM to all clients. To do this it keeps an in-memory `username → connection` index, so the relay sees DM routing metadata (sender/recipient usernames) but never plaintext. Group, global, typing, and key-exchange traffic — and any DM whose recipient is offline or unknown — still fall back to broadcast.
+The ZeroDrop server is a **near-dumb relay** - it forwards WebSocket messages without ever decrypting their content; all message security is client-side. As of v0.6 it does the minimum parsing required to **route direct messages to a single recipient** (unicast) instead of broadcasting every DM to all clients. To do this it keeps an in-memory `username → connection` index, so the relay sees DM routing metadata (sender/recipient usernames) but never plaintext. Group, global, and key-exchange traffic is broadcast. Frames addressed to one user, including DM typing indicators and reactions, are dropped if that user is not connected.
 
 ---
 
@@ -36,8 +36,9 @@ struct ClientHandle {
 - `mpsc::channel` (**bounded**, capacity 256) - a slow/stalled reader is
   evicted via `try_send` instead of buffering without limit (DoS guard, v0.6).
 - `next_client_id: AtomicUsize` - lock-free ID allocation.
-- `names` index - lets `relay()` unicast a DM to its recipient in O(1);
-  anything not routable falls back to `broadcast()`.
+- `names` index - lets `relay()` unicast a DM to its recipient in O(1).
+  If a name is still held by an old connection, the newer client that claimed
+  it takes over once that connection closes.
 
 ### Message Flow
 
@@ -50,17 +51,18 @@ struct ClientHandle {
                                         │
                  AUTH? ─── yes ──► learn username → id, then broadcast
                                         │ no
-            recipient set AND           │
-            channel not "group:" AND ── yes ──► unicast to that client
-            recipient is connected?     │
-                                        │ no / unknown / offline
+            for one user? ───────── yes ──► connected?  yes ──► unicast
+            (recipient set, or          │                no  ──► drop
+             "dm:" channel)             │
+                                        │ no, or a "group:" channel
                                         ▼
                                    broadcast to all (except sender)
 ```
 
-- **DM** (`dm:alice:bob`, `recipient:"bob"`) → unicast to bob only.
-- **Group / global / typing / key-exchange**, or a DM to an offline/unknown
-  name → broadcast (preserves pre-v0.6 delivery).
+- **DM** (`dm:alice:bob`, `recipient:"bob"`) → unicast to bob only, or
+  dropped if bob is not connected. Broadcasting it would show everyone who is
+  messaging whom. The same applies to typing indicators and reactions in DMs.
+- **Group / global / key-exchange announcements** → broadcast.
 - **Unparseable** frame → broadcast (old dumb-relay fallback).
 
 **Important:** The server does NOT echo messages back to the sender.
