@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Dockerfile` and `fly.toml` for the relay, with deployment instructions. They
+  replace the Shuttle instructions, because Shuttle is shutting down.
+
 ## [0.7.2] - 2026-12-24
 
 ### Fixed

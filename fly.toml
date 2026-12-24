@@ -1,0 +1,36 @@
+# Production relay: ghost.jcyrus.com and zerodrop.jcyrus.com.
+# Deploy from the repository root with `fly deploy`.
+# The app keeps its original name because Fly apps cannot be renamed.
+
+app = "ghostwire"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  RUST_LOG = "info"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Relay state is in memory, so keep exactly one machine and never stop it.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 1000
+    soft_limit = 1000
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

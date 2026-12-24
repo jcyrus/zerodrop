@@ -190,21 +190,40 @@ Server will listen on `http://0.0.0.0:8080`
 - Status Page: `http://localhost:8080`
 - Health Check: `http://localhost:8080/health`
 
-### Shuttle Deployment
+### Production (Fly.io)
+
+The public relay runs as the Fly app `ghostwire`, serving `ghost.jcyrus.com`.
+Deploy it from the repository root, on an up-to-date `main`:
 
 ```bash
-cd server
-cargo shuttle deploy
-
-# Output will show your deployment URL
-# e.g., https://zerodrop-XXXXX.shuttleapp.rs
+fly deploy --ha=false
+curl -I https://ghost.jcyrus.com/install   # expect 307
 ```
 
-**WebSocket URL:** Replace `https://` with `wss://`
+Relay state is in memory, so run exactly one machine: users on different
+machines would not see each other. A deploy briefly disconnects everyone;
+clients reconnect by themselves.
 
+To roll back, find the previous image and deploy it again:
+
+```bash
+fly releases --image
+fly deploy --ha=false --image <previous image>
 ```
-wss://zerodrop-XXXXX.shuttleapp.rs/ws
+
+To host your own, change `app` and `primary_region` in `fly.toml`, then run
+`fly apps create <name>` before deploying.
+
+### Any Docker Host
+
+```bash
+docker build -t zerodrop-relay .
+docker run -p 8080:8080 zerodrop-relay
 ```
+
+Put a TLS-terminating proxy in front so clients can use `wss://`. The proxy must
+overwrite `Fly-Client-IP` and `X-Forwarded-For`, because the relay trusts them
+for rate limiting.
 
 ---
 
@@ -393,9 +412,9 @@ kill -9 <PID>
 
 ### Production Deployment
 
-1. **Use Shuttle.rs** - Free tier, zero config
-2. **Add TLS** - Shuttle provides HTTPS/WSS automatically
-3. **Monitor** - Use Shuttle logs or add external monitoring
+1. **Use Fly.io or any Docker host** - See [Production](#production-flyio)
+2. **Add TLS** - Fly provides HTTPS/WSS automatically
+3. **Monitor** - Use `fly logs` or add external monitoring
 
 ### Future Enhancements
 
@@ -421,4 +440,4 @@ The relay is intentionally small and dependency-light; all message security is c
 
 ## Ready for Deployment 🚀
 
-The server is production-ready and can be deployed to Shuttle.rs with a single command.
+Deploy with `fly deploy`, or run the Docker image anywhere.
