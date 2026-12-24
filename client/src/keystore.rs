@@ -2,7 +2,8 @@
 // Manages ephemeral encryption keys with automatic rotation
 
 use crate::crypto::{
-    EphemeralKeypair, IdentityKeypair, compute_safety_number, decode_verifying_key,
+    EphemeralKeypair, IdentityKeypair, compute_safety_number, decode_public_key,
+    decode_verifying_key, decrypt_message_bytes,
     derive_session_keys, encode_public_key, encode_verifying_key, fingerprint_public_key,
     generate_ephemeral_keypair, generate_identity_keypair, kdf_rk, ratchet_chain_key,
     sign_message, verify_signature,
@@ -206,6 +207,38 @@ impl PeerSession {
         self.their_ratchet_public = step.their_ratchet_public;
         self.ratchet_secret = step.ratchet_keypair.secret;
         self.ratchet_public = step.ratchet_keypair.public;
+    }
+
+    /// Decrypt a pairwise frame (DM or sender-key distribution) from this peer
+    /// and advance the receive ratchet.
+    ///
+    /// `ratchet_key` is the frame's DH ratchet header, if any. It is
+    /// unauthenticated until decryption succeeds, so session state only changes
+    /// on success. Otherwise a forged frame, or one sent just before a key
+    /// rotation, would corrupt the session.
+    pub fn decrypt(&mut self, payload: &[u8], ratchet_key: Option<&str>) -> Result<String> {
+        // Skipped for v0.6 fallback sessions, which never exchanged init keys.
+        let ratchet_step = if self.dh_ratchet_enabled
+            && let Some(encoded) = ratchet_key
+            && let Ok(their_key) = decode_public_key(encoded)
+            && their_key.as_bytes() != self.their_ratchet_public.as_bytes()
+        {
+            Some(self.derive_recv_dh_ratchet(their_key))
+        } else {
+            None
+        };
+
+        let (msg_key, new_chain) = match &ratchet_step {
+            Some(step) => step.derive_recv_key(),
+            None => self.derive_recv_key(),
+        };
+        let plaintext = decrypt_message_bytes(payload, &msg_key)?;
+
+        if let Some(step) = ratchet_step {
+            self.commit_recv_dh_ratchet(step);
+        }
+        self.commit_recv(new_chain);
+        Ok(plaintext)
     }
 
     /// Test-only convenience: derive and immediately apply a DH ratchet step.

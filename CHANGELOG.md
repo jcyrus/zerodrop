@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Direct messages after key rotation** — a client that rotated its keys after
   24 hours lost every DM session until each peer reconnected or rotated.
   Sessions are now rebuilt immediately with the new keys.
+- **Sharing a group key before any DM** — `/groupkey` failed in one direction
+  for every pair of users, and broke their DMs, if they had not messaged yet.
+- **DMs after a quick reconnect** — if the relay still held a user's old
+  connection when they reconnected, their name never moved to the new one.
 
 ### Security
 
@@ -27,6 +31,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and abort on a missing or mismatched checksum.
 - The DH ratchet only advances after a message decrypts. A forged frame, or a DM
   in flight during a key rotation, could previously break the session.
+- Unencrypted messages in DM and group channels are rejected. Anyone could
+  previously forge one.
+- The relay drops DMs to users who are not connected instead of broadcasting
+  them, and sends DM typing indicators and reactions only to the other person.
+  Clients also ignore DMs meant for someone else.
+- A DM to a username containing `:` is refused. It was previously sent to
+  everyone unencrypted.
+
+### Added
+
+- CI runs the tests on Linux, macOS and Windows, plus clippy, for every pull
+  request.
 
 ## [0.7.1] - 2026-06-09
 

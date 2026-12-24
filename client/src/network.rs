@@ -164,6 +164,21 @@ fn dm_recipient_from_channel(channel_id: &str, local_username: &str) -> Option<S
     }
 }
 
+/// Channels whose messages must always be end-to-end encrypted.
+fn is_private_channel(channel_id: &str) -> bool {
+    channel_id.starts_with("dm:") || channel_id.starts_with("group:")
+}
+
+/// Whether an incoming frame is meant for us. A DM frame must be on the channel
+/// between its sender and us; older relays broadcast DMs they cannot route.
+fn is_addressed_to(msg: &WireMessage, local_username: &str) -> bool {
+    if msg.channel.starts_with("dm:") {
+        return dm_recipient_from_channel(&msg.channel, local_username).as_ref()
+            == Some(&msg.meta.sender);
+    }
+    true
+}
+
 fn build_key_exchange_message(
     username: &str,
     public_key_b64: &str,
@@ -583,6 +598,16 @@ pub async fn network_task(
                                     });
                                     continue;
                                 }
+                            } else if is_private_channel(&channel_id) {
+                                // A DM channel we cannot resolve to one peer, e.g. a
+                                // username containing ':'. Never send it as plaintext.
+                                let _ = event_tx.send(NetworkEvent::Error {
+                                    message: format!(
+                                        "Cannot send DM: no valid recipient in {}",
+                                        channel_id
+                                    ),
+                                });
+                                continue;
                             } else {
                                 // Global channel remains plaintext
                                 (content.clone(), false)
@@ -634,6 +659,7 @@ pub async fn network_task(
                             }
                         }
                         NetworkCommand::SendTypingStatus { channel_id, is_typing } => {
+                            let recipient = dm_recipient_from_channel(&channel_id, &username);
                             let msg = WireMessage {
                                 msg_type: MessageType::Typing,
                                 payload: String::new(),
@@ -644,7 +670,7 @@ pub async fn network_task(
                                 },
                                 is_typing,
                                 encrypted: false,
-                                recipient: None,
+                                recipient,
                                 ttl: None,
                                 action: false,
                                 message_id: None,
@@ -807,8 +833,13 @@ pub async fn network_task(
                                     let mut store = keystore.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Ok(session) = store.get_session(member) {
                                         let (msg_key, new_chain) = session.derive_send_key();
+                                        // Without this header the member cannot follow our DH
+                                        // ratchet if this is the first frame of a new step.
+                                        let ratchet_key = session
+                                            .dh_ratchet_enabled
+                                            .then(|| encode_public_key(&session.ratchet_public));
                                         match encrypt_message(&payload, &msg_key) {
-                                            Ok(encrypted) => Some((encrypted, new_chain)),
+                                            Ok(encrypted) => Some((encrypted, new_chain, ratchet_key)),
                                             Err(e) => {
                                                 tracing::warn!(
                                                     "Failed to encrypt sender key for {}: {}",
@@ -827,7 +858,7 @@ pub async fn network_task(
                                     }
                                 };
 
-                                let Some((encrypted_payload, new_chain)) = encrypt_result else {
+                                let Some((encrypted_payload, new_chain, ratchet_key)) = encrypt_result else {
                                     continue;
                                 };
 
@@ -847,7 +878,7 @@ pub async fn network_task(
                                     message_id: None,
                                     reaction_to: None,
                                     reaction_emoji: None,
-                                    ratchet_key: None,
+                                    ratchet_key,
                                 };
                                 if let Ok(json) = serde_json::to_string(&msg)
                                     && write.send(Message::Text(json.into())).await.is_ok()
@@ -865,6 +896,7 @@ pub async fn network_task(
                             message_id,
                             emoji,
                         } => {
+                            let recipient = dm_recipient_from_channel(&channel_id, &username);
                             let msg = WireMessage {
                                 msg_type: MessageType::Message,
                                 payload: String::new(),
@@ -875,7 +907,7 @@ pub async fn network_task(
                                 },
                                 is_typing: false,
                                 encrypted: false,
-                                recipient: None,
+                                recipient,
                                 ttl: None,
                                 action: false,
                                 message_id: None,
@@ -931,6 +963,11 @@ fn handle_wire_message(
 ) {
     match msg.msg_type {
         MessageType::Message => {
+            if !is_addressed_to(&msg, local_username) {
+                tracing::debug!("Ignoring frame from {} for someone else", msg.meta.sender);
+                return;
+            }
+
             // msg is owned here — move the Option<String> fields directly (no clone)
             if let (Some(target_id), Some(emoji)) = (msg.reaction_to, msg.reaction_emoji) {
                 let _ = event_tx.send(NetworkEvent::Reaction {
@@ -939,6 +976,20 @@ fn handle_wire_message(
                     message_id: target_id,
                     emoji,
                 });
+                return;
+            }
+
+            // DMs and groups are always encrypted, so plaintext there is forged.
+            if !msg.encrypted && is_private_channel(&msg.channel) {
+                tracing::warn!("Rejected unencrypted private message from {}", msg.meta.sender);
+                audit_logger.lock().unwrap_or_else(|e| e.into_inner()).log(
+                    SecurityEvent::SecurityWarning {
+                        message: format!(
+                            "Rejected unencrypted message claiming to be from {} in {}",
+                            msg.meta.sender, msg.channel
+                        ),
+                    },
+                );
                 return;
             }
 
@@ -1051,39 +1102,11 @@ fn handle_wire_message(
                         extracted_nonce = Some(nonce);
                     }
 
-                    // DH ratchet step (v0.7.0): only for sessions where both peers
-                    // exchanged init ratchet keys. Skipped for v0.6 fallback sessions.
-                    // The header is unauthenticated until decryption succeeds, so the
-                    // step is only derived here and committed below. Otherwise a forged
-                    // frame, or one sent just before a key rotation, would corrupt the
-                    // session.
-                    let ratchet_step = if session.dh_ratchet_enabled
-                        && let Some(rk_b64) = &msg.ratchet_key
-                        && let Ok(their_new_rk) = decode_public_key(rk_b64)
-                        && their_new_rk.as_bytes() != session.their_ratchet_public.as_bytes()
-                    {
-                        Some(session.derive_recv_dh_ratchet(their_new_rk))
-                    } else {
-                        None
-                    };
-
-                    // Single HKDF pass: derive msg_key and carry new_chain (C-1).
-                    let (msg_key, new_chain) = match &ratchet_step {
-                        Some(step) => step.derive_recv_key(),
-                        None => session.derive_recv_key(),
-                    };
-                    // Decrypt from already-decoded bytes — no second allocation (C-2).
-                    let decrypted = crate::crypto::decrypt_message_bytes(&payload_bytes, &msg_key);
-
-                    match decrypted {
+                    match session.decrypt(&payload_bytes, msg.ratchet_key.as_deref()) {
                         Ok(plaintext) => {
                             if let Some(nonce) = extracted_nonce {
                                 session.record_nonce(&nonce);
                             }
-                            if let Some(step) = ratchet_step {
-                                session.commit_recv_dh_ratchet(step);
-                            }
-                            session.commit_recv(new_chain);
                             tracing::debug!("Decrypted message from {}", msg.meta.sender);
                             store.touch_session(&msg.meta.sender);
 
@@ -1169,6 +1192,10 @@ fn handle_wire_message(
             let _ = event_tx.send(NetworkEvent::UserJoined { username });
         }
         MessageType::Typing => {
+            if !is_addressed_to(&msg, local_username) {
+                return;
+            }
+
             // User typing status changed
             let _ = event_tx.send(NetworkEvent::TypingStatus {
                 username: msg.meta.sender,
@@ -1328,12 +1355,12 @@ fn handle_wire_message(
                     return;
                 };
 
-                let (msg_key, new_chain) = session.derive_recv_key();
-                match decrypt_message(&msg.payload, &msg_key) {
-                    Ok(plaintext) => {
-                        session.commit_recv(new_chain);
-                        plaintext
-                    }
+                let decrypted = BASE64
+                    .decode(&msg.payload)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| session.decrypt(&bytes, msg.ratchet_key.as_deref()));
+                match decrypted {
+                    Ok(plaintext) => plaintext,
                     Err(e) => {
                         tracing::warn!(
                             "Ignoring sender key from {} due to decrypt failure: {}",
@@ -1732,5 +1759,65 @@ mod session_tests {
 
             assert_two_way(alice, bob);
         }
+    }
+
+    /// Encrypt a sender-key distribution the way `DistributeGroupKey` does.
+    fn sender_key(from: &str, store: &SharedStore, to: &str) -> WireMessage {
+        let mut msg = dm(from, store, to, &BASE64.encode([7u8; 96]));
+        msg.msg_type = MessageType::SenderKey;
+        msg.channel = "group:ops".to_string();
+        msg
+    }
+
+    #[test]
+    fn group_key_can_be_shared_before_any_dm() {
+        let (low, high) = ordered_stores();
+        for (alice, bob) in [(&low, &high), (&high, &low)] {
+            connect(alice, bob);
+            receive(sender_key("alice", alice, "bob"), "bob", bob);
+            assert!(bob.lock().unwrap().has_sender_key("group:ops", "alice"));
+            assert_two_way(alice, bob);
+        }
+    }
+
+    #[test]
+    fn plaintext_is_rejected_in_private_channels_only() {
+        let (alice, bob) = (store(), store());
+        connect(&alice, &bob);
+
+        let plaintext = |channel: &str| {
+            let mut msg = build_key_exchange_message("bob", "hello", None, None);
+            msg.msg_type = MessageType::Message;
+            msg.channel = channel.to_string();
+            msg
+        };
+        assert_eq!(receive(plaintext("dm:alice:bob"), "alice", &alice), None);
+        assert_eq!(receive(plaintext("group:ops"), "alice", &alice), None);
+        assert_eq!(
+            receive(plaintext("global"), "alice", &alice),
+            Some("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn dms_for_someone_else_are_ignored() {
+        let (alice, bob, carol) = (store(), store(), store());
+        connect(&alice, &bob);
+        receive(key_exchange("alice", &alice), "carol", &carol);
+
+        let msg = dm("alice", &alice, "bob", "for bob only");
+        assert_eq!(receive(msg.clone(), "carol", &carol), None);
+        assert_eq!(receive(msg, "bob", &bob), Some("for bob only".to_string()));
+    }
+
+    #[test]
+    fn dm_channel_must_match_its_sender() {
+        let mut msg = build_key_exchange_message("mallory", "x", None, None);
+        msg.channel = "dm:alice:bob".to_string();
+        assert!(!is_addressed_to(&msg, "alice"));
+        msg.meta.sender = "bob".to_string();
+        assert!(is_addressed_to(&msg, "alice"));
+        msg.channel = "global".to_string();
+        assert!(is_addressed_to(&msg, "alice"));
     }
 }
