@@ -176,17 +176,16 @@ zerodrop your_username ws://localhost:8080/ws
 
 Want to create a private network for your friends? Spin up the "Dumb Relay" in seconds.
 
-### Option A: The "One-Click" (Shuttle.rs)
-
-No config required. Perfect for free tier hosting.
+### Option A: Docker
 
 ```bash
-cd server
-cargo shuttle deploy
-# Copy the URL provided (e.g., wss://zerodrop.shuttleapp.rs)
+docker build -t zerodrop-relay .
+docker run -p 8080:8080 zerodrop-relay
 ```
 
-### Option B: Local / VPS
+For Fly.io, TLS and proxy settings, see [Running the Server](docs/dev/SERVER.md#running-the-server).
+
+### Option B: From Source
 
 ```bash
 # For local development
