@@ -14,7 +14,10 @@
 
 ## 📡 Transmission Incoming
 
-> **Note on the Rename:** ZeroDrop is now **ZeroDrop**. This change ensures absolute identity clarity and avoids naming collisions with parallel communication tech, keeping this standalone TUI chat fully distinct.
+> [!WARNING]
+> **Do not rely on ZeroDrop for sensitive conversations yet.** It has not been independently audited, and key exchanges are not authenticated: a malicious relay, or another user on the same relay, can impersonate someone. Comparing safety numbers with `/verify` helps, but they change every time either person restarts or their keys rotate. See [Known Limitations](docs/user/SECURITY.md#known-limitations).
+
+> **Note on the Rename:** GhostWire is now **ZeroDrop**. This change ensures absolute identity clarity and avoids naming collisions with parallel communication tech, keeping this standalone TUI chat fully distinct.
 
 **ZeroDrop** is a secure, ephemeral TUI chat client for those who prefer keyboards over mouse clicks. Built with **Rust** and **Ratatui**, it combines the aesthetic of a cyberpunk system monitor with the privacy of a dead-drop.
 
@@ -152,7 +155,8 @@ zerodrop your_username ws://localhost:8080/ws
 
 **Navigation:**
 
-- **`Esc` or `q`**: Quit (in normal mode)
+- **`Ctrl+C`**: Quit immediately (in any mode)
+- **`Esc` or `q`**: Quit, with confirmation (in normal mode)
 - **`h/l` or `←/→`**: Navigate channels
 - **`Tab`**: Activate selected channel
 - **`#`**: Jump to global channel

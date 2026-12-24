@@ -246,6 +246,18 @@ impl fmt::Display for UserError {
 pub fn parse_error(error_msg: &str) -> UserError {
     let error_lower = error_msg.to_lowercase();
 
+    // Already written for the user, and the generic hints would mislead.
+    if error_msg.starts_with("Message not sent:") {
+        return UserError {
+            hint: None,
+            ..UserError::new(
+                ErrorSeverity::Warning,
+                ErrorType::Network(NetworkError::Send),
+                error_msg.to_string(),
+            )
+        };
+    }
+
     // Connection errors
     if error_lower.contains("connection refused") {
         return UserError::new(

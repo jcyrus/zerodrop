@@ -39,6 +39,9 @@ struct ClientHandle {
 - `names` index - lets `relay()` unicast a DM to its recipient in O(1).
   If a name is still held by an old connection, the newer client that claimed
   it takes over once that connection closes.
+- When a user disconnects, the relay sends everyone a `SYS` frame with payload
+  `left` and that user as the sender. Connections silent for 90 seconds are
+  closed. `SYS` and `ACK` frames from clients are dropped.
 
 ### Message Flow
 
