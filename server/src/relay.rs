@@ -42,6 +42,11 @@ pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 /// relaying them.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// Close a connection that has sent nothing for this long. Live clients answer
+/// our 30-second pings, so silence means the connection died without closing
+/// (for example, a laptop went to sleep).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Minimal view of the wire message needed for routing. All fields are optional
 /// / defaulted so a malformed or unexpected payload never fails to parse — it
 /// just falls back to broadcast. Mirrors the client's `WireMessage`
@@ -113,21 +118,41 @@ struct Registry {
 }
 
 impl Registry {
-    /// Remove a client, passing its name on if someone else is waiting for it.
-    fn remove(&mut self, id: ClientId) -> Option<ClientHandle> {
-        let handle = self.clients.remove(&id)?;
-        if let Some(name) = &handle.username {
-            self.release_name(id, name);
+    /// Remove clients and tell the remaining ones which users have left.
+    ///
+    /// Runs under the registry lock, so a "left" notice can never overtake the
+    /// AUTH of the same user reconnecting. Clients too slow to take the notice
+    /// are removed as well.
+    fn disconnect(&mut self, ids: &[ClientId]) {
+        let mut pending = ids.to_vec();
+        while let Some(id) = pending.pop() {
+            let Some(handle) = self.clients.remove(&id) else {
+                continue;
+            };
+            debug!("Removed client {}", id);
+            let Some(name) = handle.username else {
+                continue;
+            };
+            if !self.release_name(id, &name) {
+                continue;
+            }
+            let notice = left_notice(&name);
+            for (&other, handle) in &self.clients {
+                if handle.tx.try_send(Arc::clone(&notice)).is_err() {
+                    pending.push(other);
+                }
+            }
         }
-        Some(handle)
     }
 
     /// Give up `name` if `id` owns it. The longest-connected other client that
     /// claimed it takes over: typically the same user, who reconnected before
     /// the relay noticed their old connection had died.
-    fn release_name(&mut self, id: ClientId, name: &str) {
+    ///
+    /// Returns `true` if nobody holds the name any more, i.e. the user left.
+    fn release_name(&mut self, id: ClientId, name: &str) -> bool {
         if self.names.get(name) != Some(&id) {
-            return;
+            return false;
         }
         let next = self
             .clients
@@ -138,12 +163,30 @@ impl Registry {
         match next {
             Some(next) => {
                 self.names.insert(name.to_string(), next);
+                false
             }
             None => {
                 self.names.remove(name);
+                true
             }
         }
     }
+}
+
+/// Relay-generated notice that `username` has disconnected.
+fn left_notice(username: &str) -> Arc<str> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    serde_json::json!({
+        "type": "SYS",
+        "payload": "left",
+        "channel": "global",
+        "meta": { "sender": username, "timestamp": timestamp },
+    })
+    .to_string()
+    .into()
 }
 
 /// Shared state for the relay server
@@ -239,15 +282,16 @@ impl RelayState {
         Some((id, rx))
     }
 
-    /// Unregister a client and drop any username it owned.
+    /// Unregister a client, announcing its departure to the others.
     async fn unregister_client(&self, id: ClientId) {
         // Acquire registry lock, clean up name index, then release before
         // touching auth_rate (consistent lock-acquisition order avoids deadlocks).
         let from_ip = {
             let mut reg = self.registry.write().await;
-            let maybe_handle = reg.remove(id);
+            let from_ip = reg.clients.get(&id).map(|handle| handle.from_ip);
+            reg.disconnect(&[id]);
             info!("Client {} disconnected. Total clients: {}", id, reg.clients.len());
-            maybe_handle.map(|h| h.from_ip)
+            from_ip
         };
         if let Some(ip) = from_ip {
             self.auth_rate.lock().unwrap().remove(&ip);
@@ -309,6 +353,12 @@ impl RelayState {
     async fn relay(&self, from: ClientId, from_ip: IpAddr, content: String) {
         match serde_json::from_str::<Envelope>(&content) {
             Ok(env) => {
+                // Only the relay may announce departures or confirm delivery.
+                if matches!(env.msg_type.as_str(), "SYS" | "ACK") {
+                    debug!("Dropping forged {} frame from client {}", env.msg_type, from);
+                    return;
+                }
+
                 // Learn the sender's username from its AUTH announcement,
                 // subject to per-IP rate limiting to mitigate AUTH floods.
                 if env.msg_type == "AUTH" {
@@ -413,14 +463,9 @@ impl RelayState {
         }
     }
 
-    /// Remove dead clients and any username index entries they owned.
+    /// Remove dead clients, announcing the departure of any users they were.
     async fn remove_clients(&self, ids: &[ClientId]) {
-        let mut reg = self.registry.write().await;
-        for &id in ids {
-            if reg.remove(id).is_some() {
-                debug!("Removed dead client {}", id);
-            }
-        }
+        self.registry.write().await.disconnect(ids);
     }
 
     /// Get the current number of connected clients
@@ -483,7 +528,15 @@ pub async fn handle_websocket(socket: WebSocket, state: RelayState, from_ip: IpA
     // Handle incoming messages from this client
     let state_clone = state.clone();
     let mut recv_task = tokio::spawn(async move {
-        while let Some(result) = ws_rx.next().await {
+        loop {
+            let result = match tokio::time::timeout(IDLE_TIMEOUT, ws_rx.next()).await {
+                Ok(Some(result)) => result,
+                Ok(None) => break,
+                Err(_) => {
+                    info!("Client {} went silent, closing", client_id);
+                    break;
+                }
+            };
             match result {
                 Ok(Message::Text(text)) => {
                     // Drop and log oversized frames rather than relaying them.
@@ -707,6 +760,58 @@ mod tests {
         state.relay(alice, test_ip(), typing("global")).await;
         assert!(bob_rx.try_recv().is_ok());
         assert!(carol_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn departure_is_announced_to_everyone_else() {
+        let state = RelayState::with_limits(10, 8);
+        let (alice, mut alice_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (bob, _bob_rx) = state.try_register_client(test_ip()).await.unwrap();
+        state.relay(alice, test_ip(), auth_json("alice")).await;
+        state.relay(bob, test_ip(), auth_json("bob")).await;
+        while alice_rx.try_recv().is_ok() {}
+
+        state.unregister_client(bob).await;
+        let notice = alice_rx.try_recv().expect("alice should hear that bob left");
+        assert!(notice.contains(r#""type":"SYS""#), "{notice}");
+        assert!(notice.contains(r#""payload":"left""#), "{notice}");
+        assert!(notice.contains(r#""sender":"bob""#), "{notice}");
+
+        // Unregistering again (already evicted) must not repeat the notice.
+        state.unregister_client(bob).await;
+        assert!(alice_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn departure_is_not_announced_if_the_user_is_still_connected() {
+        let state = RelayState::with_limits(10, 8);
+        let (alice, mut alice_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (old, _old_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (new, _new_rx) = state.try_register_client(test_ip()).await.unwrap();
+        state.relay(alice, test_ip(), auth_json("alice")).await;
+        state.relay(old, test_ip(), auth_json("bob")).await;
+        state.relay(new, test_ip(), auth_json("bob")).await;
+        while alice_rx.try_recv().is_ok() {}
+
+        state.unregister_client(old).await;
+        assert!(alice_rx.try_recv().is_err(), "bob is still connected");
+        state.unregister_client(new).await;
+        assert!(alice_rx.try_recv().is_ok(), "bob has now left");
+    }
+
+    #[tokio::test]
+    async fn clients_cannot_forge_relay_frames() {
+        let state = RelayState::with_limits(10, 8);
+        let (mallory, _mallory_rx) = state.try_register_client(test_ip()).await.unwrap();
+        let (_alice, mut alice_rx) = state.try_register_client(test_ip()).await.unwrap();
+
+        for kind in ["SYS", "ACK"] {
+            let forged = format!(
+                r#"{{"type":"{kind}","payload":"left","channel":"global","meta":{{"sender":"bob","timestamp":0}}}}"#
+            );
+            state.relay(mallory, test_ip(), forged).await;
+            assert!(alice_rx.try_recv().is_err(), "{kind} must not be relayed");
+        }
     }
 
     #[tokio::test]

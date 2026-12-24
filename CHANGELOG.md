@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-24
+
 ### Fixed
 
 - **Default relay domain** — docs and CLI help now consistently use
@@ -24,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for every pair of users, and broke their DMs, if they had not messaged yet.
 - **DMs after a quick reconnect** — if the relay still held a user's old
   connection when they reconnected, their name never moved to the new one.
+- **Quitting while the relay is unreachable** — could hang for over a minute. The
+  client now exits within about a second.
+- **Ctrl+C** — now quits from any mode, as the help text always said.
+- **Users who leave** — the relay now announces when someone disconnects, so they
+  no longer stay in the user list. Sending a DM to them shows an error. The relay
+  also closes connections that have been silent for 90 seconds.
+- **Users already online** — now appear in the list as soon as you join, not only
+  after they send a message.
 
 ### Security
 
@@ -38,11 +48,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Clients also ignore DMs meant for someone else.
 - A DM to a username containing `:` is refused. It was previously sent to
   everyone unencrypted.
+- The relay ignores "left" notices and delivery receipts sent by clients, which
+  could previously be forged.
 
 ### Added
 
 - CI runs the tests on Linux, macOS and Windows, plus clippy, for every pull
   request.
+
+### Documentation
+
+- The README now warns against relying on ZeroDrop for sensitive conversations,
+  and `SECURITY.md` no longer claims that key exchange is authenticated.
 
 ## [0.7.1] - 2026-06-09
 

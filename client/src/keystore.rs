@@ -685,6 +685,14 @@ impl KeyStore {
         self.known_peer_order.push_back(username.to_string());
     }
 
+    /// Drop the session with a peer who has left. The remembered key and
+    /// verification stay, so a different key on their return is still detected.
+    pub fn remove_session(&mut self, username: &str) {
+        self.sessions.remove(username);
+        self.pending_exchanges.remove(username);
+        self.pending_ratchet_keys.remove(username);
+    }
+
     /// Clean up stale sessions
     pub fn cleanup_stale_sessions(&mut self) {
         let now = Utc::now();

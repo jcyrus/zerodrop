@@ -2,8 +2,8 @@
 
 **Vision**: A secure, ephemeral, terminal-based communication platform with zero-trust architecture and end-to-end encryption.
 
-**Current Version**: v0.7.0
-**Last Updated**: 2026-06-04
+**Current Version**: v0.7.2
+**Last Updated**: 2026-12-24
 
 ---
 
@@ -66,7 +66,7 @@
 
 - [x] **Symmetric Chain Ratchet** — Each DM session advances send/receive chains via HKDF, giving a unique message key per message. _Note: this is a symmetric ratchet, not the full DH Double Ratchet — sessions do not self-heal after key compromise (addressed in v0.7.0)._
 - [x] **Replay Protection** — Per-session nonce tracking rejects replayed DM ciphertext; writes audit log events
-- [x] **Group Message Encryption** — Sender-key-based E2EE for `group:*` channels with auto-bootstrap distribution
+- [x] **Group Message Encryption** — Sender-key-based E2EE for `group:*` channels, with keys shared by `/groupkey`. _Note: the client has no way to open a group channel yet (planned for v0.8.0)._
 
 ---
 
@@ -150,6 +150,27 @@
 
 - [x] **Wire format corrected** — `MessageType` now serializes as a plain JSON string (`"MSG"`, `"ACK"`, etc.) instead of the nested internally-tagged object. Fixes DM unicast routing, AUTH registration, and delivery receipt delivery which were all silently broken by the previous nested format.
 - [x] **`MessageType::Unknown`** — catch-all for unrecognised type strings from future protocol versions; prevents parse errors on version skew.
+
+---
+
+### v0.7.1 — Rename
+
+**Released**: June 2026
+
+- [x] **GhostWire is now ZeroDrop** — New binary, config directory and package names
+
+---
+
+### v0.7.2 — Reliability & Privacy Fixes
+
+**Released**: December 2026
+
+- [x] **Key rotation** — DM sessions survive the 24-hour rotation
+- [x] **DM privacy** — The relay no longer broadcasts undeliverable DMs, or DM typing indicators and reactions
+- [x] **Forged plaintext rejected** — Unencrypted messages in DM and group channels are dropped
+- [x] **Presence** — Departures are announced, and new arrivals see who is already online
+- [x] **Installers** — Working one-line installs with checksum verification
+- [x] **Continuous integration** — Tests on Linux, macOS and Windows for every pull request
 
 ---
 
@@ -288,6 +309,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on:
 
 ---
 
-**Last Updated**: 2026-06-04
+**Last Updated**: 2026-12-24
 **Maintained By**: @jcyrus
 **License**: MIT

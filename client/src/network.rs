@@ -557,7 +557,7 @@ pub async fn network_task(
                                 } else {
                                     let _ = event_tx.send(NetworkEvent::Error {
                                         message: format!(
-                                            "Cannot send encrypted DM to {}: no active session",
+                                            "Message not sent: no secure session with {}. They may be offline.",
                                             recip
                                         ),
                                     });
@@ -603,7 +603,7 @@ pub async fn network_task(
                                 // username containing ':'. Never send it as plaintext.
                                 let _ = event_tx.send(NetworkEvent::Error {
                                     message: format!(
-                                        "Cannot send DM: no valid recipient in {}",
+                                        "Message not sent: no valid recipient in {}",
                                         channel_id
                                     ),
                                 });
@@ -1177,6 +1177,10 @@ fn handle_wire_message(
                     username: msg.meta.sender,
                 });
             } else if msg.payload.contains("left") {
+                keystore
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_session(&msg.meta.sender);
                 let _ = event_tx.send(NetworkEvent::UserLeft {
                     username: msg.meta.sender,
                 });
@@ -1808,6 +1812,20 @@ mod session_tests {
         let msg = dm("alice", &alice, "bob", "for bob only");
         assert_eq!(receive(msg.clone(), "carol", &carol), None);
         assert_eq!(receive(msg, "bob", &bob), Some("for bob only".to_string()));
+    }
+
+    #[test]
+    fn session_ends_when_a_peer_leaves_and_resumes_when_they_return() {
+        let (alice, bob) = (store(), store());
+        connect(&alice, &bob);
+
+        let mut left = build_key_exchange_message("bob", "left", None, None);
+        left.msg_type = MessageType::System;
+        receive(left, "alice", &alice);
+        assert!(!alice.lock().unwrap().has_session("bob"));
+
+        connect(&alice, &bob);
+        assert_two_way(&alice, &bob);
     }
 
     #[test]

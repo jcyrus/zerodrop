@@ -773,6 +773,20 @@ impl App {
         }
     }
 
+    /// Add a user who was already online when we joined, without announcing it.
+    pub fn add_present_user(&mut self, username: &str) {
+        if username != self.username && !self.users.iter().any(|u| u.username == username) {
+            self.users.push(User::new(username.to_string()));
+        }
+    }
+
+    /// Forget everyone in the roster. Used when we disconnect: we would miss
+    /// people leaving, and everyone still online re-announces on reconnect.
+    pub fn clear_users(&mut self) {
+        self.users.clear();
+        self.selected_user = 0;
+    }
+
     /// Remove a user from the roster
     pub fn remove_user(&mut self, username: &str) {
         if let Some(pos) = self.users.iter().position(|u| u.username == username) {

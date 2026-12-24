@@ -1,7 +1,7 @@
 # ZeroDrop Security Model
 
-**Version**: v0.6.0
-**Last Updated**: May 31, 2026
+**Version**: v0.7.2
+**Last Updated**: December 24, 2026
 **Status**: Released security model
 
 ---
@@ -148,7 +148,8 @@ HKDF(shared_secret) -> encryption_key || mac_key || chain_key
 #### Group Message Encryption
 
 - **Status**: ✅ Sender-key encryption for `group:*` channels
-- **Distribution**: Manual `/groupkey` support plus automatic first-send bootstrap
+- **Distribution**: Manual, with `/groupkey`
+- **Limitation**: The client cannot open a group channel yet
 - **Ratchet**: Sender keys advance per message via a symmetric chain ratchet
 
 #### Secure Deletion
@@ -180,15 +181,16 @@ HKDF(shared_secret) -> encryption_key || mac_key || chain_key
 
 ✅ **Man-in-the-Middle (MITM)** _(partial)_
 
-- Key exchange is authenticated
+- ⚠️ Key exchange is **not** authenticated (see _Known Limitations_)
 - Manual safety number verification is available via `/verify` and `/confirm`
 - Key-change detection (TOFU): a changed key for a previously **verified** peer
   triggers a loud in-app warning and invalidates the prior verification
 
 ✅ **Replay Attacks**
 
-- Nonce history detects replayed DM ciphertext
-- Replays are rejected before decryption
+- Nonce history detects replayed DM ciphertext within a session
+- ⚠️ **Limitation**: replaying an old key exchange resets the session, after
+  which old messages can be replayed
 
 ✅ **Memory Forensics** _(partial)_
 
@@ -320,18 +322,16 @@ safety_number = SHA256(your_public_key || their_public_key)
   ZeroDrop exchanges the *rotating* X25519 ephemeral key, a change to an
   unverified peer is treated as routine rotation and logged quietly.)
 
+- **DH ratchet for DMs** (since v0.7.0) — each reply from the peer brings a new
+  Diffie-Hellman key, so a session recovers after a leaked chain key
+
 **Not Yet Implemented**:
 
-- **DH Double Ratchet** (like Signal) — there is no per-message
-  Diffie-Hellman step, so ZeroDrop does **not** yet provide
-  post-compromise security (a leaked chain key compromises subsequent
-  messages until the next 24-hour ephemeral rotation)
+- **Message counters and skipped keys** — if a message is lost, later messages
+  from that sender cannot be decrypted until the next ratchet step or key
+  exchange
 
-### Roadmap: full DH Double Ratchet
-
-The current symmetric ratchet gives unique per-message keys but not
-post-compromise security. A future release would add the DH step so the
-chain self-heals after a key compromise:
+### How the DH ratchet works
 
 ```
 DH ratchet step ──► new root key ──► new sending chain
@@ -421,9 +421,10 @@ DH ratchet step ──► new root key ──► new sending chain
 
 ## Known Limitations
 
-1. **No Post-Compromise Security**
-   - The symmetric chain ratchet gives unique per-message keys but does not self-heal after a key compromise; a leaked chain key exposes subsequent messages until the next 24-hour rotation
-   - A full DH Double Ratchet (Signal-style) is planned for v0.7.0
+1. **Impersonation**
+   - Key exchanges are not signed, and the relay does not check that a message's sender name matches the connection it came from
+   - A malicious relay can read DMs by substituting keys. Another user on the relay can send messages as someone else
+   - Safety numbers (`/verify`) detect this, but they are based on temporary keys, so they change when either person restarts or their keys rotate
 
 2. **Metadata Leakage**
    - Server sees connection timing, message frequency, and (since v0.6) the DM social graph (sender/recipient usernames)
@@ -431,7 +432,7 @@ DH ratchet step ──► new root key ──► new sending chain
    - Sealed sender and message padding are planned for v0.9.0
 
 3. **TOFU Only**
-   - First key exchange is unauthenticated; vulnerable to active MITM at first contact
+   - A changed key is only shown as a warning for peers you had verified; for others it is written to the audit log
    - Manual safety-number verification (`/verify`, `/confirm`) is available but not required
    - Key-change detection (v0.6.0) warns loudly when a previously verified peer's key changes
 
@@ -504,11 +505,11 @@ We follow **responsible disclosure**:
 - [x] Username index hardening (orphan/stale/hijack prevention)
 - [x] TOFU peer key-change detection (loud warning for verified peers)
 
-### v0.7.0 - Post-Compromise Security
+### ✅ v0.7.0 - Post-Compromise Security
 
-- [ ] DH Double Ratchet for DMs (post-compromise security, session self-healing)
-- [ ] Group sender-key ratchet per message
-- [ ] Per-IP rate limiting
+- [x] DH ratchet for DMs (post-compromise security, session self-healing)
+- [x] Group sender-key rotation detection
+- [x] Per-IP rate limiting
 
 ### v0.9.0 - Advanced Privacy
 

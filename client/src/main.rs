@@ -40,8 +40,18 @@ struct Cli {
     server_url: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// How long to wait for a clean disconnect before exiting anyway.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Do not wait for blocking work, such as a DNS lookup that is timing out.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
@@ -88,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     // Spawn the network task in a separate async runtime
     // This is the CRITICAL async/sync split!
     tracing::debug!("Spawning network task for user: {}", username);
-    let network_handle = tokio::spawn(network::network_task(
+    let mut network_handle = tokio::spawn(network::network_task(
         server_url.clone(),
         username.clone(),
         event_tx,
@@ -110,7 +120,15 @@ async fn main() -> anyhow::Result<()> {
     // Shutdown network task
     tracing::debug!("Shutting down network task");
     let _ = command_tx.send(NetworkCommand::Disconnect);
-    let _ = network_handle.await;
+    // The task cannot see this command while it is connecting or waiting to
+    // reconnect, so stop it if it does not finish promptly.
+    if tokio::time::timeout(SHUTDOWN_GRACE, &mut network_handle)
+        .await
+        .is_err()
+    {
+        network_handle.abort();
+        let _ = network_handle.await;
+    }
 
     // Print any errors
     if let Err(err) = result {
@@ -203,9 +221,15 @@ fn run_ui_loop(
 fn handle_key_event(
     app: &mut App,
     key: KeyCode,
-    _modifiers: KeyModifiers,
+    modifiers: KeyModifiers,
     command_tx: &mpsc::UnboundedSender<NetworkCommand>,
 ) -> anyhow::Result<()> {
+    // Raw mode delivers Ctrl+C as a key press. Quit from any mode.
+    if key == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        app.quit();
+        return Ok(());
+    }
+
     if app.show_quit_confirmation {
         match key {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('q') => app.quit(),
@@ -609,6 +633,7 @@ fn handle_network_event(app: &mut App, event: NetworkEvent) {
         NetworkEvent::Disconnected => {
             tracing::warn!("Disconnected from server");
             app.set_connected(false);
+            app.clear_users();
         }
         NetworkEvent::Message {
             sender,
@@ -730,6 +755,9 @@ fn handle_network_event(app: &mut App, event: NetworkEvent) {
                 app.set_peer_public_key(username.clone(), *public_key.as_bytes());
             }
 
+            // Existing users answer our arrival with a key exchange, not AUTH.
+            app.add_present_user(&username);
+
             tracing::info!("✓ Key exchange complete with {}", username);
             app.add_message(ChatMessage::system_with_severity(
                 format!("🔒 Secure session established with {}", username),
@@ -829,5 +857,56 @@ fn handle_network_event(app: &mut App, event: NetworkEvent) {
                 msg.delivery_status = DeliveryStatus::Delivered;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new("alice".to_string(), "ws://localhost:8080/ws".to_string())
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_every_mode_but_plain_c_does_not() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        for mode in [InputMode::Normal, InputMode::Editing, InputMode::Command] {
+            let mut app = app();
+            app.input_mode = mode;
+            handle_key_event(&mut app, KeyCode::Char('c'), KeyModifiers::NONE, &tx).unwrap();
+            assert!(!app.should_quit);
+            handle_key_event(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL, &tx).unwrap();
+            assert!(app.should_quit);
+        }
+    }
+
+    #[test]
+    fn roster_follows_who_is_online() {
+        let mut app = app();
+        let names = |app: &App| -> Vec<String> {
+            app.users.iter().map(|u| u.username.clone()).collect()
+        };
+        for name in ["bob", "carol", "bob", "alice"] {
+            handle_network_event(
+                &mut app,
+                NetworkEvent::KeyExchangeReceived {
+                    username: name.to_string(),
+                    public_key_b64: String::new(),
+                },
+            );
+        }
+        assert_eq!(names(&app), ["bob", "carol"]);
+
+        handle_network_event(
+            &mut app,
+            NetworkEvent::UserLeft {
+                username: "bob".to_string(),
+            },
+        );
+        assert_eq!(names(&app), ["carol"]);
+
+        handle_network_event(&mut app, NetworkEvent::Disconnected);
+        assert!(names(&app).is_empty());
     }
 }
