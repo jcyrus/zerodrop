@@ -1,6 +1,7 @@
 // ZeroDrop Server - Shuttle Entry Point
 // This is the "dumb relay" server that knows nothing about message content
 
+mod install;
 mod relay;
 mod status_page;
 mod util;
@@ -44,20 +45,6 @@ async fn ws_handler(
         .on_upgrade(move |socket| relay::handle_websocket(socket, state, from_ip))
 }
 
-/// Redirect to the install script
-async fn install_redirect() -> impl IntoResponse {
-    axum::response::Redirect::temporary(
-        "https://raw.githubusercontent.com/jcyrus/zerodrop/main/install.sh",
-    )
-}
-
-/// Redirect to the PowerShell install script
-async fn install_ps1_redirect() -> impl IntoResponse {
-    axum::response::Redirect::temporary(
-        "https://raw.githubusercontent.com/jcyrus/zerodrop/main/install.ps1",
-    )
-}
-
 /// Main Shuttle entry point
 #[shuttle_runtime::main]
 async fn main() -> shuttle_axum::ShuttleAxum {
@@ -84,8 +71,8 @@ async fn main() -> shuttle_axum::ShuttleAxum {
             "/ws",
             get(ws_handler).layer(GovernorLayer::new(governor_conf)),
         )
-        .route("/install", get(install_redirect))
-        .route("/install.ps1", get(install_ps1_redirect))
+        .route("/install", get(install::sh))
+        .route("/install.ps1", get(install::ps1))
         .with_state(state)
         .layer(
             TraceLayer::new_for_http()

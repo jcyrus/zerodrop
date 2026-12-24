@@ -5,7 +5,7 @@
 Open **PowerShell** (not Command Prompt) and run:
 
 ```powershell
-irm https://zerodrop.jcyrus.com/install.ps1 | iex
+irm https://ghost.jcyrus.com/install.ps1 | iex
 ```
 
 ## After Installation

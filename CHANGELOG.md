@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Default relay domain** — docs and CLI help now consistently use
+  `ghost.jcyrus.com`; the v0.7.1 rename had changed them to a different host.
+- **Explicit server URL** — a `SERVER_URL` argument is now always honoured.
+  Passing the old built-in default was silently replaced by the config value.
+- **Install script** — `install.sh` no longer fails by matching both the binary
+  and its `.sha256` file when looking up the release asset.
+- **Install routes** — `/install` and `/install.ps1` are served by both server
+  binaries, not only the Shuttle one.
+
+### Security
+
+- Both install scripts verify the SHA-256 checksum published with the release
+  and abort on a missing or mismatched checksum.
+
 ## [0.7.1] - 2026-06-09
 
 ### Changed
@@ -279,7 +295,7 @@ See `docs/SECURITY.md` for complete details.
   - Root Cause: Intermediate proxies and load balancers (including Shuttle's infrastructure) were timing out idle WebSocket connections due to lack of traffic
   - Solution: Both client and server now send ping frames every 30 seconds and properly respond to ping/pong messages, keeping the connection active even when users aren't chatting
 
-- **Default Server URL**: Changed client default from `ws://localhost:8080/ws` to `wss://zerodrop.jcyrus.com/ws`
+- **Default Server URL**: Changed client default from `ws://localhost:8080/ws` to `wss://ghost.jcyrus.com/ws`
   - Implementation: `client/src/main.rs`
   - Impact: Users can now connect without specifying a server URL. Running `zerodrop username` now connects to production by default instead of failing with "Connection refused"
   - Root Cause: The hardcoded localhost default was intended for development but caused confusion for end users
@@ -303,7 +319,7 @@ See `docs/SECURITY.md` for complete details.
 - **Windows Installer**: PowerShell installation script for Windows users
   - Implementation: `install.ps1` with automatic PATH configuration
   - Server route: `/install.ps1` redirects to raw GitHub script
-  - Impact: Windows users can now install with one-liner: `irm https://zerodrop.jcyrus.com/install.ps1 | iex`
+  - Impact: Windows users can now install with one-liner: `irm https://ghost.jcyrus.com/install.ps1 | iex`
   - Automatically adds installation directory to user PATH
   - Includes instructions for refreshing PATH in current session
 
@@ -311,7 +327,7 @@ See `docs/SECURITY.md` for complete details.
 
 ### Added
 
-- **One-Liner Installation**: New "Hacker" install command `curl -sL https://zerodrop.jcyrus.com/install | bash`.
+- **One-Liner Installation**: New "Hacker" install command `curl -sL https://ghost.jcyrus.com/install | bash`.
 - **Install Script**: Robust `install.sh` with OS (Linux/macOS) and Architecture (x64/arm64) detection.
 - **Cross-Platform Builds**: GitHub Actions workflow to automatically build and release binaries for Linux, macOS, and Windows.
 - **Server Redirect**: Added `/install` route to server to redirect to the raw install script.

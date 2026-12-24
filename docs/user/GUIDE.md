@@ -29,9 +29,9 @@ A comprehensive guide to using the ZeroDrop encrypted chat client.
 | Platform             | Command                                                                                           |
 | -------------------- | ------------------------------------------------------------------------------------------------- |
 | macOS (Homebrew)     | `brew install jcyrus/tap/zerodrop`                                                               |
-| Windows (Scoop)      | `scoop bucket add zerodrop https://github.com/jcyrus/scoop-zerodrop && scoop install zerodrop` |
-| Linux / macOS (curl) | `curl -fsSL https://zerodrop.jcyrus.com/install.sh \| sh`                                            |
-| Windows (PowerShell) | `irm https://zerodrop.jcyrus.com/install.ps1 \| iex`                                                 |
+| Windows (Scoop)      | `scoop bucket add jcyrus https://github.com/jcyrus/scoop-bucket && scoop install zerodrop` |
+| Linux / macOS (curl) | `curl -fsSL https://ghost.jcyrus.com/install \| bash`                                            |
+| Windows (PowerShell) | `irm https://ghost.jcyrus.com/install.ps1 \| iex`                                                 |
 
 For Windows-specific details (PATH setup, troubleshooting), see [WINDOWS.md](WINDOWS.md).
 
@@ -53,7 +53,7 @@ zerodrop alice ws://localhost:8080/ws
 | Argument     | Required | Default                     | Description               |
 | ------------ | -------- | --------------------------- | ------------------------- |
 | `USERNAME`   | No       | `ghost_XXXXXXXX` (random)   | Your display name         |
-| `SERVER_URL` | No       | `wss://zerodrop.jcyrus.com/ws` | WebSocket server endpoint |
+| `SERVER_URL` | No       | `wss://ghost.jcyrus.com/ws` | WebSocket server endpoint |
 
 ### First Launch
 
@@ -355,7 +355,7 @@ If the file doesn't exist, ZeroDrop creates one with defaults on first launch.
 
 ```toml
 # Server to connect to (overridden by CLI argument)
-default_server_url = "wss://zerodrop.jcyrus.com/ws"
+default_server_url = "wss://ghost.jcyrus.com/ws"
 
 # Send typing indicators to other users
 send_typing_indicators = true
@@ -378,7 +378,7 @@ max_backoff_secs = 16      # Maximum retry delay (exponential backoff)
 
 | Option                                | Type    | Default                     | Description                                                |
 | ------------------------------------- | ------- | --------------------------- | ---------------------------------------------------------- |
-| `default_server_url`                  | String  | `wss://zerodrop.jcyrus.com/ws` | WebSocket URL for the relay server                         |
+| `default_server_url`                  | String  | `wss://ghost.jcyrus.com/ws` | WebSocket URL for the relay server                         |
 | `send_typing_indicators`              | Boolean | `true`                      | Whether to broadcast typing status                         |
 | `log_retention_days`                  | Integer | `7`                         | Days to keep rotated log files                             |
 | `timestamp_format`                    | String  | `24h`                       | Timestamp display: `24h`, `12h`, `DateTime`, or `Relative` |

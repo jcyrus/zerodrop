@@ -113,10 +113,10 @@ mod tests {
     #[test]
     fn render_uses_tls_for_remote_hosts() {
         let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("zerodrop.jcyrus.com"));
+        headers.insert("host", HeaderValue::from_static("ghost.jcyrus.com"));
 
         let html = render(2, &headers, true);
-        assert!(html.contains("wss://zerodrop.jcyrus.com/ws"));
+        assert!(html.contains("wss://ghost.jcyrus.com/ws"));
     }
 
     #[test]
