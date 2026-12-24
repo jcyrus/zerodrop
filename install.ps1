@@ -51,6 +51,24 @@ try {
     exit 1
 }
 
+# Verify checksum
+Write-Host "Verifying checksum..."
+$CHECKSUM_FILE = "$TEMP_FILE.sha256"
+try {
+    Invoke-WebRequest -Uri "$DOWNLOAD_URL.sha256" -OutFile $CHECKSUM_FILE -UseBasicParsing
+    $EXPECTED = ((Get-Content -Path $CHECKSUM_FILE -Raw).Trim() -split '\s+')[0]
+    $ACTUAL = (Get-FileHash -Algorithm SHA256 -Path $TEMP_FILE).Hash
+    if ($EXPECTED -ne $ACTUAL) {
+        throw "expected $EXPECTED, got $ACTUAL"
+    }
+} catch {
+    Remove-Item -Path $TEMP_FILE -Force -ErrorAction SilentlyContinue
+    Write-Host "❌ Checksum verification failed. Nothing was installed: $_" -ForegroundColor Red
+    exit 1
+} finally {
+    Remove-Item -Path $CHECKSUM_FILE -Force -ErrorAction SilentlyContinue
+}
+
 # Move to install directory
 Write-Host "Installing to system..."
 Move-Item -Path $TEMP_FILE -Destination "$INSTALL_DIR\$BINARY_NAME" -Force

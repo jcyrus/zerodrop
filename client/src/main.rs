@@ -23,9 +23,6 @@ use ratatui::DefaultTerminal;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Default server URL (can be overridden via CLI args)
-const DEFAULT_SERVER_URL: &str = "wss://zerodrop.jcyrus.com/ws";
-
 /// ZeroDrop - Ephemeral terminal chat client
 #[derive(Parser)]
 #[command(name = "zerodrop")]
@@ -38,9 +35,9 @@ struct Cli {
     #[arg(value_name = "USERNAME")]
     username: Option<String>,
 
-    /// WebSocket server URL
-    #[arg(value_name = "SERVER_URL", default_value = DEFAULT_SERVER_URL)]
-    server_url: String,
+    /// WebSocket server URL (default: `default_server_url` from the config file)
+    #[arg(value_name = "SERVER_URL")]
+    server_url: Option<String>,
 }
 
 #[tokio::main]
@@ -62,7 +59,6 @@ async fn main() -> anyhow::Result<()> {
     });
 
     tracing::info!("ZeroDrop client starting");
-    tracing::info!("Server URL: {}", config.default_server_url);
 
     // Parse command line arguments using clap
     let cli = Cli::parse();
@@ -73,11 +69,11 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // CLI args override config file
-    let server_url = if cli.server_url != DEFAULT_SERVER_URL {
-        cli.server_url
-    } else {
-        config.default_server_url.clone()
-    };
+    let server_url = cli
+        .server_url
+        .unwrap_or_else(|| config.default_server_url.clone());
+
+    tracing::info!("Server URL: {}", server_url);
 
     // Create the application state with configuration
     let mut app = App::new(username.clone(), server_url.clone());

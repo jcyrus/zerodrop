@@ -1,6 +1,7 @@
 // ZeroDrop Server - Local Development Entry Point
 // This binary is used for local development without Shuttle runtime
 
+mod install;
 mod relay;
 mod status_page;
 mod util;
@@ -83,6 +84,8 @@ async fn main() {
             "/ws",
             get(ws_handler).layer(GovernorLayer::new(governor_conf)),
         )
+        .route("/install", get(install::sh))
+        .route("/install.ps1", get(install::ps1))
         .with_state(state)
         .layer(
             TraceLayer::new_for_http()
